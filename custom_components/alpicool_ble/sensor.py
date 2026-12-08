@@ -17,6 +17,11 @@ from .const import DOMAIN
 from .entity import AlpicoolEntity
 
 SENSORS = {
+    "running_status": {
+        "name": "Running Status",
+        "entity_category": EntityCategory.DIAGNOSTIC,
+        "value_fn": lambda status: status.get("running_status"),
+    },
     "battery_percent": {
         "name": "Battery",
         "unit": PERCENTAGE,
