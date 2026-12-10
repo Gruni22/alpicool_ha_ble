@@ -16,6 +16,7 @@ This component was inspired by the prior work done by klightspeed's [BrassMonkey
 * **Sensor:** Separate `sensor` entities for diagnostic data:
     * Battery charge percentage.
     * Battery voltage.
+    * Raw running-status code (model-specific interpretation; not a power measurement).
 * **Switch:** A `switch` entity to enable or disable the fridge's control panel lock.
 * **Number:** `number` entities to configure advanced settings directly from the UI:
     * Compressor start delay (in minutes).
@@ -24,10 +25,21 @@ This component was inspired by the prior work done by klightspeed's [BrassMonkey
     * Battery saver
 
 ## Dual-Zone Support
-This integration supports !!!untested!!! **both single and dual-zone fridges**. 
+This integration supports **both single and dual-zone fridges**. See the model-specific test reports below.
 
 * For **dual-zone** models, it will create two `climate` entities (`... Left` and `... Right`), which will both become available.
 * For **single-zone** models, only one `climate` entity is created.
+
+***
+## BODEGA / BODEGACOOLER coolers
+
+| Model | Status |
+|---|---|
+| 42-quart (40 L) dual-zone 12 V portable refrigerator | One unit tested on 2026-12-08 with integration 3.1.14: status updates, both climate zones, target-temperature writes/readback, and battery voltage confirmed. |
+
+* The tested unit advertises as `A1-…` and works with **Pair on start-up (Bind)** disabled. This report does not establish compatibility with every BODEGA model or hardware revision.
+* The **Running Status** diagnostic sensor exposes the existing protocol field as an unchanged integer. On this unit, code `1` coincided with cooling demand and lower reported supply voltage; code `2` appeared after removing cooling demand, with higher reported voltage. This is consistent with running versus idle/waiting, but compressor activity and current were not measured directly.
+* Other codes and models are unverified, so the sensor does not translate codes into compressor states or estimate watts. A missing field produces an unknown value rather than an invented status.
 
 ***
 ## MAENTUM cooler boxes (Plug-in Festivals GmbH)
