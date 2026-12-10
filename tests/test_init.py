@@ -76,6 +76,10 @@ class FakeFridge:
         """Register the integration's notification handler."""
         self._notify = handler
 
+    async def stop_notify(self, uuid) -> None:
+        """Unregister the notification handler."""
+        self._notify = None
+
     async def disconnect(self) -> None:
         """Drop the connection."""
         self.is_connected = False

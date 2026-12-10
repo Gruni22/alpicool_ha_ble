@@ -185,6 +185,100 @@ def test_notification_handler_skips_preamble(fridge: FridgeApi) -> None:
     assert fridge.status["left_target"] == -5
 
 
+# Dual zone status from issue #42 (36 bytes, valid checksum 0x04d2).
+ISSUE_42_FRAME = bytes.fromhex(
+    "fefe2101000101020814ec0200000000fd0009640d030400000001020c140300020004d2"
+)
+
+
+def test_notification_handler_resyncs_on_duplicated_chunk(
+    fridge: FridgeApi,
+) -> None:
+    """A repeated first chunk must not shift the right zone (issue #42)."""
+    fridge._notification_handler(None, bytearray(ISSUE_42_FRAME[:20]))
+    fridge._notification_handler(None, bytearray(ISSUE_42_FRAME[:20]))
+    fridge._notification_handler(None, bytearray(ISSUE_42_FRAME[20:]))
+
+    assert fridge.status["right_target"] == 4
+    assert fridge.status["right_current"] == 3
+    assert fridge._notification_buffer == b""
+
+
+def test_notification_handler_keeps_fe_fe_inside_valid_frame(
+    fridge: FridgeApi,
+) -> None:
+    """FE FE inside a frame with a good checksum is data, not a new header."""
+    payload = bytearray(SINGLE_ZONE_PAYLOAD)
+    payload[11:13] = b"\xfe\xfe"  # left_tc_mid / left_tc_cold -2
+    packet = bytearray(b"\xfe\xfe")
+    packet.append(len(payload) + 3)
+    packet.append(Request.QUERY)
+    packet.extend(payload)
+    packet.extend((sum(packet) & 0xFFFF).to_bytes(2, "big"))
+
+    fridge._notification_handler(None, bytearray(packet))
+
+    assert fridge.status["left_tc_cold"] == -2
+    assert fridge.status["left_target"] == -5
+
+
+def test_notification_handler_ignores_short_status(fridge: FridgeApi) -> None:
+    """A status too short to decode does not count as an answer (issue #42)."""
+    fridge._notification_handler(None, bytearray(b"\xfe\xfe\x04\x01\x00\x01\x00"))
+
+    assert fridge.status == {}
+    assert not fridge._status_updated_event.is_set()
+
+
+# --- Write mode fallback (issues #25 and #36) ------------------------------
+
+
+def _answering_client(fridge: FridgeApi, answers_with_response) -> FakeClient:
+    """Return a client whose fridge only answers one of the two write modes."""
+    client = FakeClient()
+
+    async def write_gatt_char(uuid, data, response=False):
+        client.writes.append(bytes(data))
+        if response == answers_with_response:
+            packet = bytearray(b"\xfe\xfe")
+            packet.append(len(SINGLE_ZONE_PAYLOAD) + 1)
+            packet.append(Request.QUERY)
+            packet.extend(SINGLE_ZONE_PAYLOAD)
+            fridge._notification_handler(None, packet)
+
+    client.write_gatt_char = write_gatt_char
+    return client
+
+
+async def test_update_status_switches_write_mode_once(
+    fridge: FridgeApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fridge that ignores acknowledged writes gets unacknowledged ones."""
+    monkeypatch.setattr(api_module, "_STATUS_TIMEOUT", 0.01)
+    fridge._client = _answering_client(fridge, answers_with_response=False)
+    fridge._can_switch_write_mode = True
+    fridge._write_requires_response = True
+
+    assert await fridge.update_status() is True
+    assert fridge._write_requires_response is False
+    assert fridge._write_mode_confirmed is True
+
+
+async def test_update_status_keeps_a_confirmed_write_mode(
+    fridge: FridgeApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A mode that worked once is kept when the fridge goes quiet (issue #25)."""
+    monkeypatch.setattr(api_module, "_STATUS_TIMEOUT", 0.01)
+    fridge._client = _answering_client(fridge, answers_with_response=True)
+    fridge._can_switch_write_mode = True
+    fridge._write_requires_response = True
+    assert await fridge.update_status() is True
+
+    fridge._client = _answering_client(fridge, answers_with_response=None)
+    assert await fridge.update_status() is False
+    assert fridge._write_requires_response is True
+
+
 # --- Fahrenheit ------------------------------------------------------------
 
 
@@ -556,9 +650,14 @@ async def test_disconnect_drops_the_client(fridge: FridgeApi) -> None:
     client = MagicMock()
     client.is_connected = True
     client.disconnect = AsyncMock()
+    client.stop_notify = AsyncMock()
     fridge._client = client
+    fridge._notification_buffer.extend(b"\xfe\xfe\x21")
 
     await fridge.disconnect()
+
+    client.stop_notify.assert_awaited_once()
+    assert fridge._notification_buffer == b""
 
     client.disconnect.assert_awaited_once()
     assert fridge._client is None

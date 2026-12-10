@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Callable
 import logging
+import warnings
 
 from bleak import BleakClient
 from bleak.backends.device import BLEDevice
@@ -53,6 +54,23 @@ def _is_set_status(payload: bytes) -> bool:
     return len(payload) >= 18 and len(payload) not in _SET_ECHO_SIZES
 
 
+# Bytes 0..17 of a status payload are decoded for every fridge.
+_MIN_STATUS_PAYLOAD_LEN = 18
+
+# Seconds to wait for the answer to a status query.
+_STATUS_TIMEOUT = 5
+
+
+def _checksum_ok(frame: bytes) -> bool:
+    """Return True if the frame ends in the plain or the doubled byte sum.
+
+    At least one fridge model sends the doubled sum, so a mismatch alone is
+    not a reason to drop a frame (see tools/alpicool_protocol.py).
+    """
+    expected = sum(frame[:-2]) & 0xFFFF
+    return int.from_bytes(frame[-2:], "big") in (expected, (expected * 2) & 0xFFFF)
+
+
 class FridgeApi:
     """A class to interact with the fridge."""
 
@@ -70,6 +88,10 @@ class FridgeApi:
         # reconnects is what kept the fridge unreachable until a reload.
         self._client: BleakClient | None = None
         self._write_requires_response = False
+        # Set once a status arrived with the current write mode; kept across
+        # reconnects so a working mode is never switched away from.
+        self._write_mode_confirmed = False
+        self._can_switch_write_mode = False
         # Buffer for reassembling fragmented packets
         self._notification_buffer = bytearray()
         self.is_available: bool = True
@@ -275,6 +297,17 @@ class FridgeApi:
                 return
 
             current_packet = self._notification_buffer[:expected_total_len]
+            # A duplicated or lost chunk leaves a second header inside the
+            # slice (issue #42). Status bytes can contain FE FE as well, so
+            # only resync when the checksum says the frame is broken.
+            nested_header = current_packet.find(b"\xfe\xfe", 2)
+            if nested_header != -1 and not _checksum_ok(current_packet):
+                _LOGGER.debug(
+                    "Resyncing on nested header, dropping: %s",
+                    current_packet[:nested_header].hex(),
+                )
+                self._notification_buffer = self._notification_buffer[nested_header:]
+                continue
             self._notification_buffer = self._notification_buffer[expected_total_len:]
 
             _LOGGER.debug("<-- RECEIVED from %s: %s", sender, current_packet.hex())
@@ -282,7 +315,9 @@ class FridgeApi:
             cmd = current_packet[3]
             payload = current_packet[4:]
 
-            if cmd in [Request.QUERY]:
+            if cmd == Request.QUERY and len(payload) < _MIN_STATUS_PAYLOAD_LEN:
+                _LOGGER.debug("Status too short, ignoring: %s", current_packet.hex())
+            elif cmd == Request.QUERY:
                 self._decode_status(payload)
                 self._status_updated_event.set()
             elif cmd == Request.BIND:
@@ -419,11 +454,22 @@ class FridgeApi:
             _LOGGER.debug(
                 "Write characteristic properties: %s", write_char.properties
             )
-            if "write" in write_char.properties:
+            self._can_switch_write_mode = {
+                "write",
+                "write-without-response",
+            } <= set(write_char.properties)
+            if self._can_switch_write_mode and self._write_mode_confirmed:
+                _LOGGER.debug(
+                    "Keeping confirmed write mode (response=%s)",
+                    self._write_requires_response,
+                )
+            elif "write" in write_char.properties:
                 # Some fridges silently drop larger unacknowledged writes (e.g.
-                # the multi-byte SET command for mode/preset/battery-saver)
-                # even though write-without-response is also advertised, so
-                # prefer an acknowledged write whenever it's available.
+                # the multi-byte SET command for mode/preset/battery-saver,
+                # issue #25) even though write-without-response is also
+                # advertised, so prefer an acknowledged write whenever it's
+                # available. Others never answer such writes (issue #36);
+                # update_status switches for them.
                 self._write_requires_response = True
                 _LOGGER.debug("Using 'write' (with response) for commands")
             elif "write-without-response" in write_char.properties:
@@ -476,12 +522,20 @@ class FridgeApi:
     async def disconnect(self):
         """Disconnect from the fridge."""
         client, self._client = self._client, None
+        self._notification_buffer.clear()
         if client and client.is_connected:
+            try:
+                await client.stop_notify(FRIDGE_NOTIFY_UUID)
+            except (BleakError, TimeoutError) as e:
+                _LOGGER.debug("Failed to stop notifications on disconnect: %s", e)
             await client.disconnect()
 
     def _max_write_size(self) -> int:
         """Return the largest payload the current connection accepts in one write."""
-        mtu = getattr(self._client, "mtu_size", None)
+        with warnings.catch_warnings():
+            # BlueZ warns on every read until the MTU was acquired (issue #36).
+            warnings.simplefilter("ignore")
+            mtu = getattr(self._client, "mtu_size", None)
         if not isinstance(mtu, int) or mtu < DEFAULT_MAX_WRITE_SIZE + 3:
             # MTU not negotiated (yet) or smaller than the default: stay safe.
             return DEFAULT_MAX_WRITE_SIZE
@@ -527,15 +581,33 @@ class FridgeApi:
             _LOGGER.debug("Cannot update status, not connected")
             return False
 
-        self._status_updated_event.clear()
-        await self._send_raw(self._build_packet(Request.QUERY, b"\x02"))
-        try:
-            await asyncio.wait_for(self._status_updated_event.wait(), timeout=5)
-        except TimeoutError:
-            _LOGGER.debug("Timeout waiting for status update")
-            return False
-        else:
+        if await self._query_status():
+            self._write_mode_confirmed = True
             return True
+        if not self._can_switch_write_mode or self._write_mode_confirmed:
+            return False
+        # Some fridges ignore acknowledged writes (issue #36), others drop
+        # unacknowledged ones (issue #25): try the other mode once.
+        self._write_requires_response = not self._write_requires_response
+        _LOGGER.debug(
+            "No status answer, retrying with response=%s",
+            self._write_requires_response,
+        )
+        if await self._query_status():
+            self._write_mode_confirmed = True
+            return True
+        return False
+
+    async def _query_status(self) -> bool:
+        """Send one status query and wait for its answer."""
+        self._status_updated_event.clear()
+        try:
+            await self._send_raw(self._build_packet(Request.QUERY, b"\x02"))
+            await asyncio.wait_for(self._status_updated_event.wait(), _STATUS_TIMEOUT)
+        except (BleakError, TimeoutError) as e:
+            _LOGGER.debug("No status answer: %r", e)
+            return False
+        return True
 
     async def start_polling(self, update_callback):
         """Start polling for status updates in the background."""
