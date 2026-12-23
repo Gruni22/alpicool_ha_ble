@@ -347,6 +347,12 @@ class FridgeApi:
                 return
 
             packet_len_byte = self._notification_buffer[2]
+            if packet_len_byte < 3:
+                # Too short for command and checksum: FE FE was data, not a
+                # header. Skip one byte only, a real header may follow.
+                _LOGGER.debug("Implausible length byte %s, resyncing", packet_len_byte)
+                self._notification_buffer = self._notification_buffer[1:]
+                continue
             expected_total_len = 3 + packet_len_byte
 
             if len(self._notification_buffer) < expected_total_len:
@@ -358,10 +364,13 @@ class FridgeApi:
                 return
 
             current_packet = self._notification_buffer[:expected_total_len]
-            # A duplicated or lost chunk leaves a second header inside the
-            # slice (issue #42). Status bytes can contain FE FE as well, so
-            # only resync when the checksum says the frame is broken.
-            nested_header = current_packet.find(b"\xfe\xfe", 2)
+            # A duplicated or lost chunk leaves the start of the next frame
+            # inside the slice (issue #42): the same FE FE, length and command.
+            # A bare FE FE can be data (two -2 values), and some fridges send
+            # no real checksum, so neither alone is a reason to resync.
+            nested_header = self._notification_buffer.find(
+                self._notification_buffer[:4], 2, expected_total_len + 3
+            )
             if nested_header != -1 and not _checksum_ok(current_packet):
                 _LOGGER.debug(
                     "Resyncing on nested header, dropping: %s",

@@ -238,6 +238,45 @@ def test_notification_handler_keeps_fe_fe_inside_valid_frame(
     assert fridge.status["left_target"] == -5
 
 
+def _issue_42_frame(tc_mid: int, tc_cold: int, trailer: bytes | None = None) -> bytes:
+    """Return the issue #42 frame with other TC values and checksum bytes."""
+    frame = bytearray(ISSUE_42_FRAME[:-2])
+    frame[15], frame[16] = tc_mid & 0xFF, tc_cold & 0xFF
+    frame += trailer or (sum(frame) & 0xFFFF).to_bytes(2, "big")
+    return bytes(frame)
+
+
+@pytest.mark.parametrize(
+    ("trailer", "chunks"),
+    [
+        # Fridges whose last two bytes are no checksum (neftaly, note 1).
+        (b"\x81\x23", lambda f: [f[:20], f[20:]]),
+        (b"\x81\x23", lambda f: [f[:20], f[:20], f[20:]]),
+        # A real checksum, FE FE in the data and a duplicated first chunk.
+        (None, lambda f: [f[:20], f[:20], f[20:]]),
+    ],
+)
+def test_notification_handler_keeps_fe_fe_data_without_checksum(
+    fridge: FridgeApi, trailer, chunks
+) -> None:
+    """Only a repeated frame start is a reason to resync, not any FE FE."""
+    frame = _issue_42_frame(-2, -2, trailer)
+    for chunk in chunks(frame):
+        fridge._notification_handler(None, bytearray(chunk))
+
+    assert fridge.status["left_tc_mid"] == -2
+    assert fridge.status["left_tc_cold"] == -2
+    assert fridge.status["right_target"] == 4
+    assert fridge._notification_buffer == b""
+
+
+def test_notification_handler_skips_implausible_length(fridge: FridgeApi) -> None:
+    """FE FE 00 is no frame header and must not crash the handler."""
+    fridge._notification_handler(None, bytearray(b"\xfe\xfe\x00" + ISSUE_42_FRAME))
+
+    assert fridge.status["right_target"] == 4
+
+
 def test_notification_handler_ignores_short_status(fridge: FridgeApi) -> None:
     """A status too short to decode does not count as an answer (issue #42)."""
     fridge._notification_handler(None, bytearray(b"\xfe\xfe\x04\x01\x00\x01\x00"))
